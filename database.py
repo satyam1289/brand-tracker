@@ -330,10 +330,22 @@ def add_article(company_id: int, title: str, link: str, published_at: str, sourc
             norm_link = _normalize_link(link)
             norm_title = _normalize_title(title)
 
-            for row in rows[1:]:
-                if len(row) > 1:
-                    if _normalize_link(row[1]) == norm_link or (norm_title and _normalize_title(row[0]) == norm_title):
-                        return False
+            def _is_dup(sheet_rows):
+                for row in sheet_rows[1:]:
+                    if len(row) > 1:
+                        if _normalize_link(row[1]) == norm_link or (norm_title and _normalize_title(row[0]) == norm_title):
+                            return True
+                return False
+
+            if _is_dup(rows):
+                return False
+
+            # Final fresh check against the live sheet: another app instance (e.g. old + new
+            # instance overlapping during a Render redeploy) may have saved it moments ago.
+            fresh = w_art.get("A:B")
+            if _is_dup(fresh):
+                _sheet_rows_cache[sheet_title] = {'time': time.time(), 'rows': [list(r) for r in fresh]}
+                return False
 
             new_row = [
                 title,
