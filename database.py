@@ -279,46 +279,76 @@ def get_user_articles_sheet(user_email: str = None):
     return w
 
 import time
+import re
+import threading
+from urllib.parse import urlsplit, parse_qsl, urlencode
+
 _sheet_rows_cache = {}
+# Fetching runs in many threads; serialize check-then-append so the same story
+# found by two keywords / two regions at the same moment is saved only once.
+_add_article_lock = threading.Lock()
+
+_TRACKING_PARAM = re.compile(r"^(utm_|fbclid$|gclid$|ref$|ref_|cmpid$|mc_|ocid$|from$|amp$|outputtype$)")
+
+
+def _normalize_link(link: str) -> str:
+    """Canonical form of a URL so tracking params / www / amp / trailing slash don't defeat dedup."""
+    link = (link or "").strip().lower()
+    try:
+        p = urlsplit(link)
+        host = p.netloc
+        for prefix in ("www.", "m.", "amp."):
+            if host.startswith(prefix):
+                host = host[len(prefix):]
+        path = re.sub(r"/amp/?$", "", p.path).replace("/amp_", "/").rstrip("/")
+        query = [(k, v) for k, v in parse_qsl(p.query) if not _TRACKING_PARAM.match(k)]
+        return host + path + ("?" + urlencode(sorted(query)) if query else "")
+    except Exception:
+        return link
+
+
+def _normalize_title(title: str) -> str:
+    """Lowercase, punctuation-free headline so tiny formatting differences don't defeat dedup."""
+    return re.sub(r"[^a-z0-9ऀ-ॿ]+", " ", (title or "").lower()).strip()
+
 
 def add_article(company_id: int, title: str, link: str, published_at: str, source: str, summary: str = None, sentiment: str = None, extraction_method: str = 'summary', user_email: str = '', company_name: str = 'Event Feed', region: str = 'Global'):
     try:
         w_art = get_user_articles_sheet(user_email)
         sheet_title = w_art.title
-        now = time.time()
-        
-        # Fast in-memory row caching to prevent 60+ repeated HTTP calls to Google Sheets API
-        if sheet_title in _sheet_rows_cache and (now - _sheet_rows_cache[sheet_title]['time'] < 15):
-            rows = _sheet_rows_cache[sheet_title]['rows']
-        else:
-            rows = w_art.get_all_values()
-            _sheet_rows_cache[sheet_title] = {'time': now, 'rows': rows}
-        
-        # Check for duplicate links or titles inside the user's sheet
-        norm_link = link.strip().lower()
-        norm_title = title.strip().lower()
-        
-        for row in rows[1:]:
-            if len(row) > 1:
-                db_title = row[0].strip().lower()
-                db_link = row[1].strip().lower()
-                if db_link == norm_link or db_title == norm_title:
-                    return False
-                
-        new_row = [
-            title,
-            link,
-            published_at,
-            source,
-            company_name,
-            region
-        ]
-        w_art.append_row(new_row)
-        
-        # Immediately append to in-memory cache so subsequent items in batch don't duplicate
-        rows.append(new_row)
-        _sheet_rows_cache[sheet_title] = {'time': time.time(), 'rows': rows}
-        return True
+
+        with _add_article_lock:
+            now = time.time()
+            # Fast in-memory row caching to prevent 60+ repeated HTTP calls to Google Sheets API
+            if sheet_title in _sheet_rows_cache and (now - _sheet_rows_cache[sheet_title]['time'] < 15):
+                rows = _sheet_rows_cache[sheet_title]['rows']
+            else:
+                rows = w_art.get_all_values()
+                _sheet_rows_cache[sheet_title] = {'time': now, 'rows': rows}
+
+            # Check for duplicate links or titles inside the user's sheet
+            norm_link = _normalize_link(link)
+            norm_title = _normalize_title(title)
+
+            for row in rows[1:]:
+                if len(row) > 1:
+                    if _normalize_link(row[1]) == norm_link or (norm_title and _normalize_title(row[0]) == norm_title):
+                        return False
+
+            new_row = [
+                title,
+                link,
+                published_at,
+                source,
+                company_name,
+                region
+            ]
+            w_art.append_row(new_row)
+
+            # Immediately append to in-memory cache so subsequent items in batch don't duplicate
+            rows.append(new_row)
+            _sheet_rows_cache[sheet_title] = {'time': time.time(), 'rows': rows}
+            return True
     except Exception as e:
         print(f"Error adding article to user sheet: {e}")
         return False

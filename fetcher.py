@@ -18,6 +18,67 @@ logger = logging.getLogger(__name__)
 # Base URL for Global and India regions
 BASE_RSS_URL = "https://news.google.com/rss/search?q={query}+when:1d{suffix}"
 
+import re
+import html as _html
+
+# Crisis-tracked keywords that need strict relevance.
+# key   -> tracked keyword (lowercase)
+# query -> exact-phrase Google News query (avoids loose word matches)
+# must  -> regexes; the headline or summary must match at least one, else the story is dropped
+STRICT_KEYWORDS = {
+    "goldi solar": {
+        "query": '"Goldi Solar" OR "GoldiSolar"',
+        "must": [r"\bgoldi\b", r"goldisolar"],
+    },
+    "mahesh ramanujam": {
+        "query": '"Mahesh Ramanujam"',
+        "must": [r"mahesh\s+ramanujam"],
+    },
+    "ishver dholakiya": {
+        "query": '"Ishver Dholakiya" OR "Ishver Dholakia" OR "Ishwar Dholakiya"',
+        "must": [r"(ishver|ishwar)\s+dholaki?ya"],
+    },
+    "dhruv dholakiya": {
+        "query": '"Dhruv Dholakiya"',
+        "must": [r"dhruv\s+dholaki?ya"],
+    },
+    "dhruv dholakia": {
+        "query": '"Dhruv Dholakia"',
+        "must": [r"dhruv\s+dholaki?ya"],
+    },
+}
+
+
+def _strip_html(text: str) -> str:
+    return _html.unescape(re.sub(r"<[^>]+>", " ", text or ""))
+
+
+def is_relevant_for_keyword(company_name: str, title: str, summary: str) -> bool:
+    """Return False when a strict keyword is not mentioned in the headline/summary."""
+    rule = STRICT_KEYWORDS.get(company_name.strip().lower())
+    if not rule:
+        return True
+    text = (title + " " + _strip_html(summary)).lower()
+    return any(re.search(p, text) for p in rule["must"])
+
+
+def article_body_mentions_keyword(company_name: str, url: str, session, headers) -> bool:
+    """For stories whose headline doesn't name the keyword (e.g. 'PSU ordered to pay solar
+    manufacturer'), open the article and confirm the keyword is in the body.
+    If the page can't be read (paywall/blocked), keep the story - the exact-phrase
+    Google query already matched it, and missing a crisis story is worse than one extra row."""
+    rule = STRICT_KEYWORDS.get(company_name.strip().lower())
+    if not rule:
+        return True
+    try:
+        resp = session.get(url, headers=headers, timeout=10)
+        if resp.status_code != 200 or not resp.text:
+            return True
+        body = resp.text.lower()
+        return any(re.search(p, body) for p in rule["must"])
+    except Exception:
+        return True
+
 def is_within_24_hours(published_at: str) -> bool:
     if published_at == 'Unknown Date':
         return False
@@ -54,6 +115,10 @@ def fetch_rss_for_company(company_name: str, company_id: int, region: str = 'Glo
         source = getattr(entry, 'source', {}).get('title', 'Google News')
         summary = getattr(entry, 'summary', '')
         
+        # 0. Strict relevance for crisis-tracked keywords (e.g. Goldi Solar and its leadership):
+        #    headline match is enough; otherwise the article body is checked after URL decoding.
+        headline_relevant = is_relevant_for_keyword(company_name, title, summary)
+
         # 1. Enforce strict keyword relevance in the headline (title) only for I/O Connect queries
         comp_lower = company_name.lower()
         if "i/o" in comp_lower or "io" in comp_lower or "connect" in comp_lower:
@@ -132,7 +197,12 @@ def fetch_rss_for_company(company_name: str, company_id: int, region: str = 'Glo
                     logger.warning(f"gnewsdecoder failed: {decoded.get('message')}")
             except Exception as e:
                 logger.error(f"Error using gnewsdecoder: {e}")
-        
+
+        if not headline_relevant and final_url and "news.google.com" not in final_url:
+            if not article_body_mentions_keyword(company_name, final_url, session, headers):
+                logger.info(f"Skipping irrelevant story for '{company_name}': {title}")
+                return None
+
         # 2. Add to Google Sheets database (with region column)
         if final_url:
             is_new = add_article(
@@ -162,6 +232,9 @@ def fetch_rss_for_company(company_name: str, company_id: int, region: str = 'Glo
         comp_clean = company_name.lower().replace(" ", "").replace("-", "")
         if "oister" in comp_clean:
             query_term = 'Oister Global OR OisterGlobal OR Oister'
+        strict_rule = STRICT_KEYWORDS.get(company_name.strip().lower())
+        if strict_rule:
+            query_term = strict_rule["query"]
             
         encoded_query = urllib.parse.quote(query_term)
         suffix = "&gl=IN&ceid=IN:en" if r == 'India' else ""
