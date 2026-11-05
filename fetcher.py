@@ -22,29 +22,44 @@ import re
 import html as _html
 
 # Crisis-tracked keywords that need strict relevance.
-# key   -> tracked keyword (lowercase)
-# query -> exact-phrase Google News query (avoids loose word matches)
-# must  -> regexes; the headline or summary must match at least one, else the story is dropped
+# key     -> tracked keyword (lowercase)
+# queries -> exact-phrase Google News queries, each fetched separately
+#            (Google's OR across quoted phrases silently returns 0 results in some editions)
+# must    -> regexes; headline/summary - or, failing that, the article body - must match one
+# extra_editions -> regional-language editions searched when region is India or Both
+#            (Hindi media carries Goldi Solar stories that never appear in the English feeds)
+_HI = "&hl=hi&gl=IN&ceid=IN:hi"
+_GU = "&hl=gu&gl=IN&ceid=IN:gu"
+# Full "Goldi Solar" only: bare "Goldi"/"गोल्डी" mostly matches unrelated people (e.g. gangster Goldy Brar)
+_GOLDI_MUST = [r"goldi\s*solar", r"गोल्डी\s*सोल(ा)?र", r"ગોલ્ડી\s*સોલ(ા)?ર"]
+_DHRUV_MUST = [r"dhruv\s+dholaki?ya", r"ध्रुव\s*ढोलकिया", r"ધ્રુવ\s*ધોળકિયા"]
 STRICT_KEYWORDS = {
     "goldi solar": {
-        "query": '"Goldi Solar" OR "GoldiSolar"',
-        "must": [r"\bgoldi\b", r"goldisolar"],
+        "queries": ['"Goldi Solar"', '"GoldiSolar"'],
+        "must": _GOLDI_MUST,
+        "extra_editions": [
+            ("India-Hindi", _HI, '"गोल्डी सोलर"'),
+            ("India-Hindi", _HI, '"Goldi Solar"'),
+            ("India-Gujarati", _GU, '"ગોલ્ડી સોલાર"'),
+            ("India-Gujarati", _GU, '"ગોલ્ડી સોલર"'),
+            ("India-Gujarati", _GU, '"Goldi Solar"'),
+        ],
     },
     "mahesh ramanujam": {
-        "query": '"Mahesh Ramanujam"',
+        "queries": ['"Mahesh Ramanujam"'],
         "must": [r"mahesh\s+ramanujam"],
     },
     "ishver dholakiya": {
-        "query": '"Ishver Dholakiya" OR "Ishver Dholakia" OR "Ishwar Dholakiya"',
-        "must": [r"(ishver|ishwar)\s+dholaki?ya"],
+        "queries": ['"Ishver Dholakiya"', '"Ishver Dholakia"', '"Ishwar Dholakiya"'],
+        "must": [r"(ishver|ishwar)\s+dholaki?ya", r"ईश्वर\s*ढोलकिया", r"ઈશ્વર\s*ધોળકિયા"],
     },
     "dhruv dholakiya": {
-        "query": '"Dhruv Dholakiya"',
-        "must": [r"dhruv\s+dholaki?ya"],
+        "queries": ['"Dhruv Dholakiya"'],
+        "must": _DHRUV_MUST,
     },
     "dhruv dholakia": {
-        "query": '"Dhruv Dholakia"',
-        "must": [r"dhruv\s+dholaki?ya"],
+        "queries": ['"Dhruv Dholakia"'],
+        "must": _DHRUV_MUST,
     },
 }
 
@@ -227,17 +242,23 @@ def fetch_rss_for_company(company_name: str, company_id: int, region: str = 'Glo
                 }
         return None
 
+    strict_rule = STRICT_KEYWORDS.get(company_name.strip().lower())
+    feeds = []  # (region_label, url_suffix, query)
     for r in regions_to_fetch:
         query_term = company_name
         comp_clean = company_name.lower().replace(" ", "").replace("-", "")
         if "oister" in comp_clean:
             query_term = 'Oister Global OR OisterGlobal OR Oister'
-        strict_rule = STRICT_KEYWORDS.get(company_name.strip().lower())
-        if strict_rule:
-            query_term = strict_rule["query"]
-            
-        encoded_query = urllib.parse.quote(query_term)
         suffix = "&gl=IN&ceid=IN:en" if r == 'India' else ""
+        if strict_rule:
+            feeds.extend((r, suffix, q) for q in strict_rule["queries"])
+        else:
+            feeds.append((r, suffix, query_term))
+    if strict_rule and 'India' in regions_to_fetch:
+        feeds.extend(strict_rule.get("extra_editions", []))
+
+    for r, suffix, query_term in feeds:
+        encoded_query = urllib.parse.quote(query_term)
         rss_url = BASE_RSS_URL.format(query=encoded_query, suffix=suffix)
         
         try:
