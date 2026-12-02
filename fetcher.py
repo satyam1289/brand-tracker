@@ -200,7 +200,7 @@ def _rule_matches(rule: dict, text: str) -> bool:
 
 # "Also read: <other headline>" links embedded in unrelated stories (seen on Sandesh, Hindi sites)
 _ALSO_READ = re.compile(r"(also\s+read|read\s+also|read\s+more|also\s+see|यह\s+भी\s+पढ़ें|ये\s+भी\s+पढ़ें|इसे\s+भी\s+पढ़ें|"
-                        r"આ\s+પણ\s+વાંચો|વધુ\s+વાંચો)\s*[:\-–|]?[^.!?।\n]{0,250}")
+                        r"આ\s+પણ\s+વાંચો|વધુ\s+વાંચો)\s*[:\-–|]?[^।\n]{0,250}")  # linked headlines contain ? and :
 
 
 def _page_text(html_text: str) -> str:

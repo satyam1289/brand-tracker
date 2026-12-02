@@ -104,11 +104,8 @@ with st.sidebar:
     is_p = cached_is_paused()
     if is_p:
         st.markdown(
-            """
-            <div style="background-color: #EF5350; color: #FFFFFF; font-weight: bold; padding: 10px; border-radius: 8px; text-align: center; margin-bottom: 10px;">
-                ⏸️ SCRAPER IS PAUSED
-            </div>
-            """, 
+            '<div style="background-color: #EF5350; color: #FFFFFF; font-weight: bold; padding: 10px; '
+            'border-radius: 8px; text-align: center; margin-bottom: 10px;">⏸️ SCRAPER IS PAUSED</div>',
             unsafe_allow_html=True
         )
         if st.button("▶️ Resume Scraper", type="primary", use_container_width=True):
