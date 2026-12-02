@@ -1,5 +1,6 @@
 import os
 import json
+import threading
 import gspread
 from google.oauth2.service_account import Credentials
 from dotenv import load_dotenv
@@ -96,14 +97,34 @@ def get_gsheet():
         else:
             raise FileNotFoundError("Google credentials not found. Please provide 'google_creds.json' or set GOOGLE_CREDS_JSON env var.")
 
-        _client = gspread.authorize(creds)
+        # BackOffHTTPClient waits and retries when Google answers 429 (quota exceeded)
+        # instead of failing - otherwise statuses/articles are silently dropped.
+        _client = gspread.authorize(creds, http_client=gspread.BackOffHTTPClient)
         
         sheet_name = os.getenv("GOOGLE_SHEET_NAME", "Brand Tracker DB")
         if sheet_name.startswith("https://") or "docs.google.com/spreadsheets" in sheet_name:
-            _spreadsheet = _client.open_by_url(sheet_name)
+            sh = _client.open_by_url(sheet_name)
         else:
-            _spreadsheet = _client.open(sheet_name)
-            
+            sh = _client.open(sheet_name)
+
+        # spreadsheet.worksheet(name) costs a metadata READ on every call; it is called for
+        # every status update / saved story, which used up the 60-reads-per-minute quota.
+        # Cache the worksheet handles (they stay valid; only lookups of missing tabs hit the API).
+        _orig_worksheet = sh.worksheet
+        _ws_cache = {}
+        _ws_lock = threading.Lock()
+
+        def _cached_worksheet(title):
+            with _ws_lock:
+                w = _ws_cache.get(title)
+            if w is None:
+                w = _orig_worksheet(title)
+                with _ws_lock:
+                    _ws_cache[title] = w
+            return w
+
+        sh.worksheet = _cached_worksheet
+        _spreadsheet = sh
         return _spreadsheet
     except Exception as e:
         print(f"Error connecting to Google Sheets: {e}")
@@ -147,6 +168,9 @@ def init_db():
         w.append_row(["key", "value"])
 
     print("Google Sheets database initialized successfully.")
+
+_companies_rows_cache = {'time': 0, 'rows': None}  # Companies rows, for status updates
+
 
 def get_all_companies(user_email: str = None):
     try:
@@ -201,6 +225,7 @@ def add_company(name: str, region: str = 'Global', user_email: str = ''):
         new_id = max_id + 1
         
         w.append_row([new_id, name.strip(), region, "Pending first fetch", user_email])
+        _companies_rows_cache['rows'] = None
         return True
     except Exception as e:
         print(f"Error adding company: {e}")
@@ -222,6 +247,7 @@ def remove_company(name: str, user_email: str = ''):
                 
         if row_idx_to_delete != -1:
             w_comp.delete_rows(row_idx_to_delete)
+            _companies_rows_cache['rows'] = None
             
         # Note: Articles are stored globally now without company_name,
         # so we don't delete them from the Articles sheet to preserve history.
@@ -234,7 +260,13 @@ def update_company_status(company_id: int, status: str):
     try:
         sh = get_gsheet()
         w = sh.worksheet("Companies")
-        rows = w.get_all_values()
+        # One read per minute is enough to locate the row; the paused check uses it too
+        # (pausing from the UI is picked up within a minute).
+        now = time.time()
+        if _companies_rows_cache['rows'] is None or now - _companies_rows_cache['time'] > 60:
+            _companies_rows_cache['rows'] = w.get_all_values()
+            _companies_rows_cache['time'] = now
+        rows = _companies_rows_cache['rows']
         
         for idx, row in enumerate(rows):
             if idx > 0 and row[0].isdigit() and int(row[0]) == company_id:
@@ -260,6 +292,7 @@ def toggle_company_pause(company_id: int, user_email: str = ''):
                     current_status = row[3] if len(row) > 3 else ""
                     new_status = "Active" if "paused" in current_status.lower() else "Paused"
                     w.update_cell(idx + 1, 4, new_status)
+                    _companies_rows_cache['rows'] = None
                     return new_status
         return None
     except Exception as e:
@@ -288,6 +321,7 @@ import threading
 from urllib.parse import urlsplit, parse_qsl, urlencode
 
 _sheet_rows_cache = {}
+_ROWS_TTL = 60
 # Fetching runs in many threads; serialize check-then-append so the same story
 # found by two keywords / two regions at the same moment is saved only once.
 _add_article_lock = threading.Lock()
@@ -335,7 +369,7 @@ def title_already_saved(user_email: str, title: str) -> bool:
         with _add_article_lock:
             now = time.time()
             cached = _sheet_rows_cache.get(sheet_title)
-            if cached and now - cached['time'] < 15:
+            if cached and now - cached['time'] < _ROWS_TTL:
                 rows = cached['rows']
             else:
                 rows = w_art.get_all_values()
@@ -353,7 +387,7 @@ def add_article(company_id: int, title: str, link: str, published_at: str, sourc
         with _add_article_lock:
             now = time.time()
             # Fast in-memory row caching to prevent 60+ repeated HTTP calls to Google Sheets API
-            if sheet_title in _sheet_rows_cache and (now - _sheet_rows_cache[sheet_title]['time'] < 15):
+            if sheet_title in _sheet_rows_cache and (now - _sheet_rows_cache[sheet_title]['time'] < _ROWS_TTL):
                 rows = _sheet_rows_cache[sheet_title]['rows']
             else:
                 rows = w_art.get_all_values()

@@ -175,6 +175,41 @@ def _get_rss(url: str, headers: dict, cache: bool):
     return response.content
 
 
+# Google rate-limits link decoding (429 "Too Many Requests"). Space the calls out, and when
+# Google starts refusing, stop decoding for a while instead of hammering it (which extends
+# the block). Stories that couldn't be checked are not marked rejected, so the next run
+# retries them - nothing is lost, it just arrives a little later.
+_DECODE_GAP = 1.5
+_DECODE_COOLDOWN = 600
+_decode_lock = threading.Lock()
+_decode_state = {'last': 0.0, 'blocked_until': 0.0}
+
+
+def _decode_google_link(link: str):
+    """Original article URL for a Google News link, or None if it can't be decoded now."""
+    if time.time() < _decode_state['blocked_until']:
+        return None
+    with _decode_lock:
+        wait = _DECODE_GAP - (time.time() - _decode_state['last'])
+        if wait > 0:
+            time.sleep(wait)
+        _decode_state['last'] = time.time()
+    try:
+        decoded = gnewsdecoder(link)
+    except Exception as e:
+        logger.error(f"Error using gnewsdecoder: {e}")
+        return None
+    if decoded.get("status"):
+        return decoded["decoded_url"]
+    msg = str(decoded.get("message", ""))
+    if "429" in msg:
+        _decode_state['blocked_until'] = time.time() + _DECODE_COOLDOWN
+        logger.warning("Google rate-limited link decoding; pausing decoding for 10 minutes")
+    else:
+        logger.warning(f"gnewsdecoder failed: {msg}")
+    return None
+
+
 def _was_rejected(keyword: str, link: str) -> bool:
     t = _rejected.get((keyword, link))
     return bool(t and time.time() - t < _REJECT_TTL)
@@ -358,15 +393,7 @@ def fetch_rss_for_company(company_name: str, company_id: int, region: str = 'Glo
         # 2. Resolve redirect if it's a Google News link to get the original URL
         final_url = link
         if link and "news.google.com" in link:
-            try:
-                decoded = gnewsdecoder(link)
-                if decoded.get("status"):
-                    final_url = decoded["decoded_url"]
-                    logger.debug(f"Decoded Google News URL → {final_url}")
-                else:
-                    logger.warning(f"gnewsdecoder failed: {decoded.get('message')}")
-            except Exception as e:
-                logger.error(f"Error using gnewsdecoder: {e}")
+            final_url = _decode_google_link(link) or link
 
         if not headline_relevant:
             if final_url and "news.google.com" not in final_url:
@@ -461,6 +488,9 @@ def fetch_all_companies():
         return []
         
     companies = get_all_companies()
+    # Plain keywords (one feed each, e.g. other team members') first, so the heavier
+    # multi-feed crisis keywords can never delay or starve them.
+    companies.sort(key=lambda c: c['name'].strip().lower() in STRICT_KEYWORDS)
     all_new_articles = []
     
     session_start_utc = datetime.now(timezone.utc)
