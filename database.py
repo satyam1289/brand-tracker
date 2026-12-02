@@ -63,6 +63,10 @@ def get_gsheet():
         return _spreadsheet
 
     creds_file = "google_creds.json"
+    if not os.path.exists(creds_file):
+        local_creds = os.path.join(os.path.dirname(os.path.abspath(__file__)), "google_creds.json")
+        if os.path.exists(local_creds):
+            creds_file = local_creds
 
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
@@ -288,6 +292,13 @@ _sheet_rows_cache = {}
 # found by two keywords / two regions at the same moment is saved only once.
 _add_article_lock = threading.Lock()
 
+# Current crisis label per account, written to column G ("crisis") of that account's tab so
+# stories from different crises stay separated (sheet + Anexar All Results tab).
+# Accounts not listed keep the plain 6-column rows.
+CRISIS_LABELS = {
+    "satyam.singh@themavericksindia.com": "Crisis 2 (Goldi Solar)",
+}
+
 _TRACKING_PARAM = re.compile(r"^(utm_|fbclid$|gclid$|ref$|ref_|cmpid$|mc_|ocid$|from$|amp$|outputtype$)")
 
 
@@ -310,6 +321,28 @@ def _normalize_link(link: str) -> str:
 def _normalize_title(title: str) -> str:
     """Lowercase, punctuation-free headline so tiny formatting differences don't defeat dedup."""
     return re.sub(r"[^a-z0-9ऀ-ॿ]+", " ", (title or "").lower()).strip()
+
+
+def title_already_saved(user_email: str, title: str) -> bool:
+    """Cheap pre-check (uses the 15s row cache) so the fetcher can skip decoding and
+    re-reading stories that are already in the user's sheet."""
+    try:
+        w_art = get_user_articles_sheet(user_email)
+        sheet_title = w_art.title
+        norm_title = _normalize_title(title)
+        if not norm_title:
+            return False
+        with _add_article_lock:
+            now = time.time()
+            cached = _sheet_rows_cache.get(sheet_title)
+            if cached and now - cached['time'] < 15:
+                rows = cached['rows']
+            else:
+                rows = w_art.get_all_values()
+                _sheet_rows_cache[sheet_title] = {'time': now, 'rows': rows}
+        return any(len(r) > 0 and _normalize_title(r[0]) == norm_title for r in rows[1:])
+    except Exception:
+        return False
 
 
 def add_article(company_id: int, title: str, link: str, published_at: str, source: str, summary: str = None, sentiment: str = None, extraction_method: str = 'summary', user_email: str = '', company_name: str = 'Event Feed', region: str = 'Global'):
@@ -355,6 +388,9 @@ def add_article(company_id: int, title: str, link: str, published_at: str, sourc
                 company_name,
                 region
             ]
+            crisis = CRISIS_LABELS.get((user_email or "").strip().lower())
+            if crisis:
+                new_row.append(crisis)
             w_art.append_row(new_row)
 
             # Immediately append to in-memory cache so subsequent items in batch don't duplicate
